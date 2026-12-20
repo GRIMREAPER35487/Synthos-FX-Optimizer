@@ -1,5 +1,5 @@
 # Synthos FX Optimizer
-## Unreleased
+## v1.1.1-beta.1
 ### Changes
 * Faster builds, same result: on a test avatar the optimizer took ~1.16 s per build instead of ~1.87 s (about 35 s less over a 51-upload batch). The optimized controllers, clips and meshes come out identical.
   * Clips that need no path changes (most of them) are no longer copied and rebuilt only to be thrown away.
