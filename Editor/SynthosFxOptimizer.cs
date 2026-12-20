@@ -1,4 +1,4 @@
-using UnityEngine;
+﻿using UnityEngine;
 using System.Collections.Generic;
 using System.Linq;
 using VRC.SDK3.Dynamics.Contact.Components;
@@ -1229,6 +1229,10 @@ public class SynthosFxOptimizer : MonoBehaviour, VRC.SDKBase.IEditorOnly
     {
         if (clip.name == "SynthosFxOptimizer_MergedLayers_Constants")
             return clip;
+        // most clips need no change (on a test avatar 33 of 677): copying and rewriting their curves only to throw
+        // the copy away was most of this step's time, so check the bindings first
+        if (ClipPathsWouldStayTheSame(clip))
+            return clip;
         var newClip = Instantiate(clip);
         newClip.ClearCurves();
         newClip.name = clip.name;
@@ -1385,6 +1389,52 @@ public class SynthosFxOptimizer : MonoBehaviour, VRC.SDKBase.IEditorOnly
             return newClip;
         }
         return clip;
+    }
+
+    /// <summary>
+    /// True when <see cref="FixAnimationClipPaths"/> would return the clip unchanged: every binding keeps its
+    /// path and type and can be animated, no phys bone toggles get added and no material swap changes. Reads only
+    /// bindings and object reference curves, so it is much cheaper than rebuilding the clip.
+    /// </summary>
+    private bool ClipPathsWouldStayTheSame(AnimationClip clip)
+    {
+        bool changed = false;
+        foreach (var binding in AnimationUtility.GetCurveBindings(clip))
+        {
+            var fixedBinding = FixAnimationBinding(binding, ref changed);
+            if (changed || !IsAnimatableBinding(fixedBinding))
+                return false;
+            bool isGameObjectToggle = binding.type == typeof(GameObject) && binding.propertyName == "m_IsActive";
+            if (isGameObjectToggle)
+            {
+                var pathOnly = FixAnimationBindingPath(binding, ref changed);
+                if (changed || !IsAnimatableBinding(pathOnly))
+                    return false;
+            }
+            bool isRendererToggleBinding = (typeof(Renderer).IsAssignableFrom(binding.type) && binding.propertyName == "m_Enabled") || isGameObjectToggle;
+            if (isRendererToggleBinding && physBonesToDisable.TryGetValue(binding.path, out var physBonePaths) && physBonePaths.Count > 0)
+                return false;
+        }
+        foreach (var binding in AnimationUtility.GetObjectReferenceCurveBindings(clip))
+        {
+            if (GetAllMaterialSwapBindingsToRemove().Contains(binding))
+                return false;
+            var curve = AnimationUtility.GetObjectReferenceCurve(clip, binding);
+            for (int i = 0; i < curve.Length; i++)
+            {
+                var oldMat = curve[i].value as Material;
+                if (oldMat == null)
+                    continue;
+                if (!int.TryParse(binding.propertyName.Substring(binding.propertyName.LastIndexOf('[') + 1).TrimEnd(']'), out int index))
+                    continue;
+                if (optimizedSlotSwapMaterials.TryGetValue((binding.path, index), out var newMats) && newMats.ContainsKey(oldMat))
+                    return false;
+            }
+            var newBinding = FixAnimationBinding(binding, ref changed);
+            if (changed || !IsAnimatableBinding(newBinding))
+                return false;
+        }
+        return true;
     }
 
     private readonly HashSet<BlendTree> reusedBlendTreeCopies = new();
@@ -1597,16 +1647,26 @@ public class SynthosFxOptimizer : MonoBehaviour, VRC.SDKBase.IEditorOnly
             // block for an asset created in it, so AddTransition, AddStateMachineBehaviour and the other AnimatorState(Machine)
             // helpers don't put the objects they create into the controller file. The copy then works in the editor, but the
             // saved controller (and the upload) has no transitions or behaviours. Unity 2022 didn't have this problem.
-            for (int i = 0; i < avDescriptor.baseAnimationLayers.Length; i++)
+            // The files themselves are created in their own short block: one import for all of them instead of one each
+            // (~25 ms per file). Once it ends they exist and have their paths, like before.
+            AssetDatabase.StartAssetEditing();
+            try
             {
-                if (avDescriptor.baseAnimationLayers[i].animatorController is AnimatorController controller)
-                    layerCopyPaths[i] = AnimatorOptimizer.CreateControllerAsset($"{trashBinPath}c{i}_{GetControllerFileName(controller)}.controller");
+                for (int i = 0; i < avDescriptor.baseAnimationLayers.Length; i++)
+                {
+                    if (avDescriptor.baseAnimationLayers[i].animatorController is AnimatorController controller)
+                        layerCopyPaths[i] = AnimatorOptimizer.CreateControllerAsset($"{trashBinPath}c{i}_{GetControllerFileName(controller)}.controller");
+                }
+                for (int i = 0; i < avDescriptor.specialAnimationLayers.Length; i++)
+                {
+                    var index = i + avDescriptor.baseAnimationLayers.Length;
+                    if (avDescriptor.specialAnimationLayers[i].animatorController is AnimatorController controller)
+                        layerCopyPaths[index] = AnimatorOptimizer.CreateControllerAsset($"{trashBinPath}c{index}_{GetControllerFileName(controller)}.controller");
+                }
             }
-            for (int i = 0; i < avDescriptor.specialAnimationLayers.Length; i++)
+            finally
             {
-                var index = i + avDescriptor.baseAnimationLayers.Length;
-                if (avDescriptor.specialAnimationLayers[i].animatorController is AnimatorController controller)
-                    layerCopyPaths[index] = AnimatorOptimizer.CreateControllerAsset($"{trashBinPath}c{index}_{GetControllerFileName(controller)}.controller");
+                AssetDatabase.StopAssetEditing();
             }
             AssetDatabase.StartAssetEditing();
             List<(string msg, int indent)> messages = new();
@@ -1733,11 +1793,27 @@ public class SynthosFxOptimizer : MonoBehaviour, VRC.SDKBase.IEditorOnly
             Profiler.EndSection();
 
             LogToFile($"- Fixing motions in {states.Length} states");
-            using (log.IndentScope())
-            using (new Profiler.Section("FixMotion()"))
-            foreach (var state in states)
+            // While a state is part of a controller, Unity redoes bookkeeping for the whole controller on every
+            // state.motion change (0.2-0.8 ms each on a big controller, ~0.35 s per build on a test avatar).
+            // With the layers swapped for an empty placeholder the changes are nearly free; they go back right after.
+            var placeholderMachine = new AnimatorStateMachine { name = "placeholder", hideFlags = HideFlags.HideAndDontSave };
+            newController.layers = layers.Select(layer => new AnimatorControllerLayer { name = layer.name, stateMachine = placeholderMachine }).ToArray();
+            try
             {
-                state.motion = FixMotion(state.motion, fixedMotions, layerCopyPaths[i], state.writeDefaultValues);
+                using (log.IndentScope())
+                using (new Profiler.Section("FixMotion()"))
+                foreach (var state in states)
+                {
+                    var motion = state.motion;
+                    var fixedMotion = FixMotion(motion, fixedMotions, layerCopyPaths[i], state.writeDefaultValues);
+                    if (fixedMotion != motion)
+                        state.motion = fixedMotion;
+                }
+            }
+            finally
+            {
+                newController.layers = layers;
+                DestroyImmediate(placeholderMachine);
             }
 
             var syncedLayerIndices = layers.Select((layer, index) => (layer, index)).Where(p => p.layer != null && p.layer.syncedLayerIndex >= 0).Select(p => p.index).ToArray();

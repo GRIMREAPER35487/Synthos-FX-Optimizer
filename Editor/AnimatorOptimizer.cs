@@ -1,4 +1,4 @@
-#if UNITY_EDITOR
+﻿#if UNITY_EDITOR
 using System.Collections.Generic;
 using System.Linq;
 using d4rkpl4y3r.AvatarOptimizer.Extensions;
@@ -1074,32 +1074,20 @@ namespace d4rkpl4y3r.AvatarOptimizer
             var oldAnimatorsByChildren = new Dictionary<AnimatorStateMachine, AnimatorStateMachine>();
             List<AnimatorStateMachine> oldStateMachines = GetStateMachinesRecursive(old, oldAnimatorsByChildren);
             List<AnimatorStateMachine> newStateMachines = GetStateMachinesRecursive(n, newAnimatorsByChildren);
-            // Generate state transitions
+            // Generate state transitions. Built directly and set once per state: Unity's AddTransition helpers grow the
+            // array and look up the asset path again for every transition, which added up on big controllers.
+            var newTransitions = new List<AnimatorStateTransition>();
             for (int i = 0; i < oldStates.Count; i++)
             {
+                newTransitions.Clear();
                 foreach (var transition in oldStates[i].transitions)
                 {
-                    AnimatorStateTransition newTransition = null;
-                    if (transition.isExit && transition.destinationState == null && transition.destinationStateMachine == null)
-                    {
-                        newTransition = newStates[i].AddExitTransition();
-                    }
-                    else if (transition.destinationState != null)
-                    {
-                        var dstState = FindMatchingState(transition.destinationState);
-                        if (dstState != null)
-                            newTransition = newStates[i].AddTransition(dstState);
-                    }
-                    else if (transition.destinationStateMachine != null)
-                    {
-                        var dstState = FindMatchingStateMachine(transition.destinationStateMachine);
-                        if (dstState != null)
-                            newTransition = newStates[i].AddTransition(dstState);
-                    }
-
+                    var newTransition = CloneStateTransition(transition);
                     if (newTransition != null)
-                        ApplyTransitionSettings(transition, newTransition);
+                        newTransitions.Add(newTransition);
                 }
+                if (newTransitions.Count > 0)
+                    newStates[i].transitions = newStates[i].transitions.Concat(newTransitions).ToArray();
             }
             
             for (int i = 0; i < oldStateMachines.Count; i++)
@@ -1138,25 +1126,18 @@ namespace d4rkpl4y3r.AvatarOptimizer
         private void GenerateStateMachineBaseTransitions(AnimatorStateMachine old, AnimatorStateMachine n, List<AnimatorState> oldStates,
             List<AnimatorState> newStates, List<AnimatorStateMachine> oldStateMachines, List<AnimatorStateMachine> newStateMachines)
         {
+            var newAnyStateTransitions = new List<AnimatorStateTransition>();
             foreach (var transition in old.anyStateTransitions)
             {
-                AnimatorStateTransition newTransition = null;
-                if (transition.destinationState != null)
-                {
-                    var dstState = FindMatchingState(transition.destinationState);
-                    if (dstState != null)
-                        newTransition = n.AddAnyStateTransition(dstState);
-                }
-                else if (transition.destinationStateMachine != null)
-                {
-                    var dstState = FindMatchingStateMachine(transition.destinationStateMachine);
-                    if (dstState != null)
-                        newTransition = n.AddAnyStateTransition(dstState);
-                }
-
+                // an any state transition always has a destination, an exit one gets dropped like before
+                if (transition.destinationState == null && transition.destinationStateMachine == null)
+                    continue;
+                var newTransition = CloneStateTransition(transition);
                 if (newTransition != null)
-                    ApplyTransitionSettings(transition, newTransition);
+                    newAnyStateTransitions.Add(newTransition);
             }
+            if (newAnyStateTransitions.Count > 0)
+                n.anyStateTransitions = n.anyStateTransitions.Concat(newAnyStateTransitions).ToArray();
 
             // Generate EntryState transitions
             foreach (var transition in old.entryTransitions)
@@ -1180,22 +1161,59 @@ namespace d4rkpl4y3r.AvatarOptimizer
             }
         }
 
-        private void AddCondition(AnimatorTransitionBase transition, AnimatorCondition condition) {
-            using var _ = new Profiler.Section("AnimatorOptimizer.AddCondition");
-            MarkParameterUsed(condition.parameter);
-            if (boolsToChangeToFloat.Contains(condition.parameter)) {
-                var mode = condition.mode == AnimatorConditionMode.If ? AnimatorConditionMode.Greater : AnimatorConditionMode.Less;
-                transition.AddCondition(mode, 0.5f, condition.parameter);
-            } else if (intsToChangeToFloat.Contains(condition.parameter)) {
-                if (condition.mode == AnimatorConditionMode.Equals) {
-                    transition.AddCondition(AnimatorConditionMode.Less, condition.threshold + 0.5f, condition.parameter);
-                    transition.AddCondition(AnimatorConditionMode.Greater, condition.threshold - 0.5f, condition.parameter);
-                } else {
-                    transition.AddCondition(condition.mode, condition.threshold + (condition.mode == AnimatorConditionMode.Greater ? 0.5f : -0.5f), condition.parameter);
-                }
-            } else {
-                transition.AddCondition(condition.mode, condition.threshold, condition.parameter);
+        // A copy of a state or any state transition: what AnimatorState.AddTransition / AddExitTransition and
+        // AnimatorStateMachine.AddAnyStateTransition create, with the old transition's settings. The caller adds it to
+        // the state. Null when the destination isn't in the copy (skipped like before).
+        private AnimatorStateTransition CloneStateTransition(AnimatorStateTransition transition)
+        {
+            AnimatorState dstState = null;
+            AnimatorStateMachine dstStateMachine = null;
+            bool isExit = transition.isExit && transition.destinationState == null && transition.destinationStateMachine == null;
+            if (!isExit)
+            {
+                if (transition.destinationState != null)
+                    dstState = FindMatchingState(transition.destinationState);
+                else if (transition.destinationStateMachine != null)
+                    dstStateMachine = FindMatchingStateMachine(transition.destinationStateMachine);
+                if (dstState == null && dstStateMachine == null)
+                    return null;
             }
+            var newTransition = new AnimatorStateTransition();
+            DisableUndo(newTransition);
+            if (dstState != null)
+                newTransition.destinationState = dstState;
+            else if (dstStateMachine != null)
+                newTransition.destinationStateMachine = dstStateMachine;
+            AddToAsset(newTransition);
+            ApplyTransitionSettings(transition, newTransition);
+            return newTransition;
+        }
+
+        // The conditions to give a copied transition, with bools and ints changed to floats where the layer merge needs it.
+        // Set as one array: AddCondition grows the array once per condition.
+        private readonly List<AnimatorCondition> newConditions = new();
+        private AnimatorCondition[] CloneConditions(AnimatorCondition[] conditions) {
+            using var _ = new Profiler.Section("AnimatorOptimizer.AddCondition");
+            newConditions.Clear();
+            void Add(AnimatorConditionMode mode, float threshold, string parameter) =>
+                newConditions.Add(new AnimatorCondition { mode = mode, threshold = threshold, parameter = parameter });
+            foreach (var condition in conditions) {
+                MarkParameterUsed(condition.parameter);
+                if (boolsToChangeToFloat.Contains(condition.parameter)) {
+                    var mode = condition.mode == AnimatorConditionMode.If ? AnimatorConditionMode.Greater : AnimatorConditionMode.Less;
+                    Add(mode, 0.5f, condition.parameter);
+                } else if (intsToChangeToFloat.Contains(condition.parameter)) {
+                    if (condition.mode == AnimatorConditionMode.Equals) {
+                        Add(AnimatorConditionMode.Less, condition.threshold + 0.5f, condition.parameter);
+                        Add(AnimatorConditionMode.Greater, condition.threshold - 0.5f, condition.parameter);
+                    } else {
+                        Add(condition.mode, condition.threshold + (condition.mode == AnimatorConditionMode.Greater ? 0.5f : -0.5f), condition.parameter);
+                    }
+                } else {
+                    Add(condition.mode, condition.threshold, condition.parameter);
+                }
+            }
+            return newConditions.ToArray();
         }
 
         private void ApplyTransitionSettings(AnimatorStateTransition transition, AnimatorStateTransition newTransition)
@@ -1214,9 +1232,7 @@ namespace d4rkpl4y3r.AvatarOptimizer
             newTransition.interruptionSource = transition.interruptionSource;
             newTransition.orderedInterruption = transition.orderedInterruption;
             newTransition.solo = transition.solo;
-            foreach (var condition in transition.conditions)
-                AddCondition(newTransition, condition);
-            
+            newTransition.conditions = CloneConditions(transition.conditions);
         }
 
         private void ApplyTransitionSettings(AnimatorTransition transition, AnimatorTransition newTransition)
@@ -1227,8 +1243,7 @@ namespace d4rkpl4y3r.AvatarOptimizer
             newTransition.mute = transition.mute;
             newTransition.name = transition.name;
             newTransition.solo = transition.solo;
-            foreach (var condition in transition.conditions)
-                AddCondition(newTransition, condition);
+            newTransition.conditions = CloneConditions(transition.conditions);
         }
     }
 }

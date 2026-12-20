@@ -1,4 +1,12 @@
 # Synthos FX Optimizer
+## Unreleased
+### Changes
+* Faster builds, same result: on a test avatar the optimizer took ~1.16 s per build instead of ~1.87 s (about 35 s less over a 51-upload batch). The optimized controllers, clips and meshes come out identical.
+  * Clips that need no path changes (most of them) are no longer copied and rebuilt only to be thrown away.
+  * Fixing state motions no longer makes Unity redo its bookkeeping for the whole controller after every change (~0.35 s on the test avatar).
+  * Copied transitions and their conditions are built directly instead of through Unity's one-at-a-time helpers.
+  * The empty controller files are created in one go instead of one import each.
+
 ## v1.1.0
 ### Changes
 * Stable release, same optimizer as v1.1.0-beta.2. It includes everything from v1.1.0-beta.1 and v1.1.0-beta.2: more layer shapes merge (AnyState, complete graph and Entry-Exit layers as state selectors, bool weighted toggles, VRCFury sliders), the MMD compatibility off fix, and the fix for Unity 6 uploads losing their animator transitions and behaviours.
